@@ -12,9 +12,10 @@ ROS topics: /teleop/help (String), /teleop/status (String), /teleop/joint_goals 
 feedback for UIs), /teleop/joint_targets (JointState: set absolute targets; merges with keyboard).
 Press ? or I in teleop to reprint keys in the log (H is wrist_roll). Parameters: verbose_teleop,
 publish_status, status_hz, keyboard_backend, joint_targets_topic, joint_goals_topic,
-publish_joint_goals_hz.
+publish_joint_goals_hz, camera_index (dynamic, reconnects like serial_port).
 
-Dynamic serial_port: change at runtime (e.g. from follower_ui); node disconnects and reconnects.
+Dynamic parameters (e.g. from follower_ui): **serial_port** and **camera_index** trigger a
+full robot reconnect on the next control tick so OpenCV uses the new USB camera index.
 """
 
 from __future__ import annotations
@@ -182,7 +183,8 @@ class FollowerKeyboardNode(Node):
         self.get_logger().info(f'Connecting to follower on {port} …')
         self._robot.connect(calibrate=calibrate)
         self._current_port = port
-        self._pending_serial_port: str | None = None
+        self._current_camera_index = cam_idx
+        self._pending_robot_reconnect = False
         self._reconnecting = False
 
         obs = self._robot.get_observation()
@@ -230,27 +232,47 @@ class FollowerKeyboardNode(Node):
     def _on_set_parameters(self, params: list[Parameter]) -> list[SetParametersResult]:
         results: list[SetParametersResult] = []
         for p in params:
-            if p.name != 'serial_port':
+            if p.name == 'serial_port':
+                if p.type_ != Parameter.Type.STRING:
+                    results.append(
+                        SetParametersResult(
+                            successful=False, reason='serial_port must be a string'))
+                    continue
+                raw = p.value.strip()
+                if not raw:
+                    results.append(
+                        SetParametersResult(
+                            successful=False, reason='serial_port cannot be empty'))
+                    continue
+                self._pending_robot_reconnect = True
                 results.append(SetParametersResult(successful=True))
-                continue
-            if p.type_ != Parameter.Type.STRING:
-                results.append(
-                    SetParametersResult(successful=False, reason='serial_port must be a string'))
-                continue
-            raw = p.value.strip()
-            if not raw:
-                results.append(
-                    SetParametersResult(successful=False, reason='serial_port cannot be empty'))
-                continue
-            self._pending_serial_port = raw
-            results.append(SetParametersResult(successful=True))
+            elif p.name == 'camera_index':
+                if p.type_ != Parameter.Type.INTEGER:
+                    results.append(
+                        SetParametersResult(
+                            successful=False, reason='camera_index must be an integer'))
+                    continue
+                if int(p.value) < 0:
+                    results.append(
+                        SetParametersResult(
+                            successful=False, reason='camera_index must be >= 0'))
+                    continue
+                self._pending_robot_reconnect = True
+                results.append(SetParametersResult(successful=True))
+            else:
+                results.append(SetParametersResult(successful=True))
         return results
 
-    def _reconnect_to_serial_port(self, port: str) -> None:
-        if port == self._current_port:
-            self.get_logger().info(f'Already connected on {port}; skipping reconnect.')
+    def _do_robot_reconnect(self) -> None:
+        port = self.get_parameter('serial_port').get_parameter_value().string_value.strip()
+        cam_idx = int(
+            self.get_parameter('camera_index').get_parameter_value().integer_value)
+        if port == self._current_port and cam_idx == self._current_camera_index:
+            self.get_logger().info(
+                'Already using this serial port and camera_index; skipping reconnect.')
             return
-        self.get_logger().warn(f'Reconnecting robot on {port} …')
+        self.get_logger().warn(
+            f'Reconnecting robot (port={port!r}, camera_index={cam_idx}) …')
         old_bot = self._robot
         new_bot = None
         obs: dict[str, Any] | None = None
@@ -264,7 +286,6 @@ class FollowerKeyboardNode(Node):
                 max_rel = float(
                     self.get_parameter('max_relative_target').get_parameter_value().double_value)
                 publish_cam = self.get_parameter('publish_camera').get_parameter_value().bool_value
-                cam_idx = int(self.get_parameter('camera_index').get_parameter_value().integer_value)
                 cam_fps = int(self.get_parameter('camera_fps').get_parameter_value().integer_value)
                 cam_w = int(self.get_parameter('camera_width').get_parameter_value().integer_value)
                 cam_h = int(self.get_parameter('camera_height').get_parameter_value().integer_value)
@@ -324,7 +345,9 @@ class FollowerKeyboardNode(Node):
                     if key in obs:
                         self._goal[key] = float(obs[key])
             self._current_port = port
-            self.get_logger().info(f'Robot now on serial port {port}')
+            self._current_camera_index = cam_idx
+            self.get_logger().info(
+                f'Robot now on serial port {port}, camera_index={cam_idx}.')
         finally:
             self._reconnecting = False
 
@@ -606,10 +629,9 @@ class FollowerKeyboardNode(Node):
     def _on_timer(self) -> None:
         if self._reconnecting:
             return
-        pending = self._pending_serial_port
-        if pending is not None:
-            self._pending_serial_port = None
-            self._reconnect_to_serial_port(pending)
+        if self._pending_robot_reconnect:
+            self._pending_robot_reconnect = False
+            self._do_robot_reconnect()
             return
 
         for ch in self._drain_keys():

@@ -28,6 +28,9 @@ setup(
     description='Keyboard teleop and camera for LeRobot SO-101 follower (ROS 2).',
     license='Apache-2.0',
     extras_require={
+        'color': [
+            'opencv-python-headless',
+        ],
         'test': [
             'pytest',
         ],

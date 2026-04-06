@@ -21,8 +21,15 @@ Camera: subscribes to sensor_msgs/Image (default camera/image_raw from follower_
 Parameters: show_camera, camera_topic, camera_max_width, camera_refresh_ms.
 Requires Pillow and numpy (declared in package setup).
 
+Color follow: optional panel under the camera — choose a **preset** (white, red, yellow,
+blue, …) or **Custom** (click the image + H/S/V tolerances). Nudges shoulder_pan /
+shoulder_lift / elbow_flex toward centering the blob. Requires OpenCV (cv2). Parameters:
+show_color_follow_panel, color_follow_preset, color_follow_*.
+
 USB port: optional selector sets parameter serial_port on follower_keyboard (reconnect).
-Parameters: show_port_selector, teleop_node_name (default follower_keyboard).
+OpenCV **camera index**: optional row sets **camera_index** on the same node (reconnect).
+
+Parameters: show_port_selector, show_camera_selector, camera_probe_max, teleop_node_name.
 
 Program (teach & play): record waypoints from current sliders, save/load JSON, play back
 with a delay between poses. Parameters: show_program_panel, program_step_delay_ms.
@@ -48,6 +55,7 @@ from tkinter import ttk
 import numpy as np
 import rclpy
 from PIL import Image as PILImage
+from PIL import ImageDraw
 from PIL import ImageTk
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -55,7 +63,19 @@ from rclpy.parameter_client import AsyncParameterClient
 from sensor_msgs.msg import Image, JointState
 
 from os101_teleop._version import __version__ as _PKG_VERSION
+from os101_teleop.color_track import (
+    HsvWindow,
+    PRESET_DISPLAY_ORDER,
+    find_color_blob_centroid,
+    normalize_preset_name,
+    opencv_available,
+    preset_ui_label,
+    rgb_pixel_to_hsv,
+)
 from os101_teleop.joints import JOINT_DISPLAY, TELEOP_JOINTS, joint_limits
+
+# Joints steered by color-follow (others stay on slider / keyboard).
+COLOR_FOLLOW_JOINTS: tuple[str, ...] = ('shoulder_pan', 'shoulder_lift', 'elbow_flex')
 
 # UI colors (light theme)
 COLOR_BG = '#f7fafc'
@@ -80,6 +100,23 @@ def _format_value(joint: str, val: float) -> str:
 
 def _scan_usb_devices() -> list[str]:
     return sorted(glob.glob('/dev/ttyACM*') + glob.glob('/dev/ttyUSB*'))
+
+
+def _probe_opencv_camera_indices(max_index: int) -> list[str]:
+    """Return string indices 0..N-1 that open with cv2.VideoCapture (may be slow)."""
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        return [str(i) for i in range(max_index)]
+    found: list[str] = []
+    for i in range(max_index):
+        cap = cv2.VideoCapture(i)
+        try:
+            if cap.isOpened():
+                found.append(str(i))
+        finally:
+            cap.release()
+    return found if found else ['0']
 
 
 def _pil_from_ros_image(
@@ -138,6 +175,8 @@ class FollowerUiNode(Node):
         self.declare_parameter('camera_max_width', 480)
         self.declare_parameter('camera_refresh_ms', 33)
         self.declare_parameter('show_port_selector', True)
+        self.declare_parameter('show_camera_selector', True)
+        self.declare_parameter('camera_probe_max', 8)
         self.declare_parameter('teleop_node_name', 'follower_keyboard')
         self.declare_parameter('show_program_panel', True)
         self.declare_parameter('program_step_delay_ms', 800)
@@ -154,6 +193,11 @@ class FollowerUiNode(Node):
         self._cam_period_s = max(self._camera_refresh_ms, 1) / 1000.0
         self._show_port_selector = self.get_parameter(
             'show_port_selector').get_parameter_value().bool_value
+        self._show_camera_selector = (
+            self._show_camera and self.get_parameter(
+                'show_camera_selector').get_parameter_value().bool_value)
+        self._camera_probe_max = max(1, int(
+            self.get_parameter('camera_probe_max').get_parameter_value().integer_value))
         self._teleop_node_name = self.get_parameter(
             'teleop_node_name').get_parameter_value().string_value
         self._show_program_panel = self.get_parameter(
@@ -164,7 +208,50 @@ class FollowerUiNode(Node):
             'show_lab_website_link').get_parameter_value().bool_value
         self._lab_website_url = self.get_parameter(
             'lab_website_url').get_parameter_value().string_value.strip() or ARISE_LAB_WEBSITE
+        self.declare_parameter('show_color_follow_panel', True)
+        self.declare_parameter('color_follow_min_area', 400)
+        self.declare_parameter('color_follow_k_pan', 3.0)
+        self.declare_parameter('color_follow_k_lift', 3.0)
+        self.declare_parameter('color_follow_k_elbow', 1.5)
+        self.declare_parameter('color_follow_max_step_deg', 4.0)
+        self.declare_parameter('color_follow_hz', 12.0)
+        self.declare_parameter('color_follow_h_tol', 12)
+        self.declare_parameter('color_follow_s_tol', 70)
+        self.declare_parameter('color_follow_v_tol', 70)
+        self.declare_parameter('color_follow_preset', 'blue')
+        pr = self.get_parameter('color_follow_preset').get_parameter_value().string_value
+        self._cf_preset_default_key = normalize_preset_name(pr)
+        self._show_color_follow = (
+            self._show_camera and self.get_parameter(
+                'show_color_follow_panel').get_parameter_value().bool_value)
+        self._cf_min_area = int(
+            self.get_parameter('color_follow_min_area').get_parameter_value().integer_value)
+        self._cf_k_pan = float(
+            self.get_parameter('color_follow_k_pan').get_parameter_value().double_value)
+        self._cf_k_lift = float(
+            self.get_parameter('color_follow_k_lift').get_parameter_value().double_value)
+        self._cf_k_elbow = float(
+            self.get_parameter('color_follow_k_elbow').get_parameter_value().double_value)
+        self._cf_max_step = float(
+            self.get_parameter('color_follow_max_step_deg').get_parameter_value().double_value)
+        self._cf_hz = max(1.0, float(
+            self.get_parameter('color_follow_hz').get_parameter_value().double_value))
+        self._cf_period_s = 1.0 / self._cf_hz
+        self._cf_h_tol_def = int(
+            self.get_parameter('color_follow_h_tol').get_parameter_value().integer_value)
+        self._cf_s_tol_def = int(
+            self.get_parameter('color_follow_s_tol').get_parameter_value().integer_value)
+        self._cf_v_tol_def = int(
+            self.get_parameter('color_follow_v_tol').get_parameter_value().integer_value)
         self._port_param_client: AsyncParameterClient | None = None
+
+        self._rgb_for_track: np.ndarray | None = None
+        self._pick_color_pending = False
+        self._color_picked = False
+        self._hsv_pick = (0, 0, 0)
+        self._last_centroid: tuple[float, float] | None = None
+        self._last_track_area = 0
+        self._last_color_control = 0.0
 
         self._program_keyframes: list[dict[str, float]] = []
         self._playback_active = False
@@ -193,6 +280,19 @@ class FollowerUiNode(Node):
         self._root.title(f'SO-101 Teleop v{_PKG_VERSION} — Ali Barenji')
         self._root.resizable(True, True)
         self._root.configure(bg=COLOR_BG)
+
+        self._cf_has_cv2 = opencv_available()
+        self._cf_enable = tk.BooleanVar(value=False)
+        self._cf_inv_pan = tk.BooleanVar(value=False)
+        self._cf_inv_lift = tk.BooleanVar(value=False)
+        self._cf_dh = tk.IntVar(value=max(1, self._cf_h_tol_def))
+        self._cf_ds = tk.IntVar(value=max(1, self._cf_s_tol_def))
+        self._cf_dv = tk.IntVar(value=max(1, self._cf_v_tol_def))
+        self._cf_status_label: tk.Label | None = None
+        self._cf_pick_btn: tk.Button | None = None
+        self._cf_preset_var = tk.StringVar(
+            value=preset_ui_label(self._cf_preset_default_key))
+        self._cf_custom_frame: tk.Frame | None = None
 
         outer = tk.Frame(self._root, bg=COLOR_BG, padx=14, pady=12)
         outer.grid(row=0, column=0, sticky='nsew')
@@ -260,6 +360,8 @@ class FollowerUiNode(Node):
             row_base = 1
 
         self._cam_label: tk.Label | None = None
+        self._cam_index_combo: ttk.Combobox | None = None
+        self._cam_index_status: tk.Label | None = None
         if self._show_camera:
             cam_wrap = tk.Frame(
                 outer, bg=COLOR_BG, highlightbackground=COLOR_BAR_BG, highlightthickness=1)
@@ -271,6 +373,44 @@ class FollowerUiNode(Node):
                 fg='#2d3748',
                 font=tkfont.Font(size=10, weight='bold'),
             ).pack(anchor='w', pady=(0, 6))
+            if self._show_camera_selector:
+                cam_idx_row = tk.Frame(cam_wrap, bg=COLOR_BG)
+                cam_idx_row.pack(fill=tk.X, pady=(0, 8))
+                tk.Label(
+                    cam_idx_row,
+                    text='OpenCV index',
+                    bg=COLOR_BG,
+                    fg='#2d3748',
+                    font=tkfont.Font(size=10, weight='bold'),
+                ).pack(side=tk.LEFT)
+                self._cam_index_combo = ttk.Combobox(
+                    cam_idx_row,
+                    width=10,
+                    state='normal',
+                    values=[str(i) for i in range(self._camera_probe_max)],
+                )
+                self._cam_index_combo.pack(side=tk.LEFT, padx=(8, 4))
+                self._cam_index_combo.set('0')
+                ttk.Button(
+                    cam_idx_row,
+                    text='Probe',
+                    command=self._refresh_camera_indices,
+                ).pack(side=tk.LEFT, padx=2)
+                ttk.Button(
+                    cam_idx_row,
+                    text='Apply / reconnect',
+                    command=self._apply_camera_index,
+                ).pack(side=tk.LEFT, padx=(8, 0))
+                self._cam_index_status = tk.Label(
+                    cam_idx_row,
+                    text='',
+                    bg=COLOR_BG,
+                    fg=COLOR_TEXT_MUTED,
+                    font=tkfont.Font(size=8),
+                    wraplength=200,
+                    justify='left',
+                )
+                self._cam_index_status.pack(side=tk.LEFT, padx=(12, 0))
             self._cam_label = tk.Label(
                 cam_wrap,
                 text='Waiting for\n' + cam_topic + ' …',
@@ -282,6 +422,142 @@ class FollowerUiNode(Node):
                 pady=48,
             )
             self._cam_label.pack(anchor='center')
+            self._cam_label.bind('<Button-1>', self._on_cam_image_click)
+
+            if self._show_color_follow:
+                cf = tk.LabelFrame(
+                    cam_wrap,
+                    text='Color follow (blob center → arm)',
+                    bg=COLOR_BG,
+                    fg='#2d3748',
+                    font=tkfont.Font(size=10, weight='bold'),
+                    padx=8,
+                    pady=8,
+                )
+                cf.pack(fill=tk.X, pady=(10, 0))
+                if not self._cf_has_cv2:
+                    tk.Label(
+                        cf,
+                        text='Install OpenCV for this feature:\n'
+                        "  pip install opencv-python-headless --user --break-system-packages",
+                        bg=COLOR_BG,
+                        fg='#c53030',
+                        font=tkfont.Font(size=9),
+                        justify=tk.LEFT,
+                    ).pack(anchor='w')
+                else:
+                    preset_row = tk.Frame(cf, bg=COLOR_BG)
+                    preset_row.pack(fill=tk.X, pady=(0, 6))
+                    tk.Label(
+                        preset_row,
+                        text='Track color',
+                        bg=COLOR_BG,
+                        fg='#2d3748',
+                        font=tkfont.Font(size=9, weight='bold'),
+                    ).pack(side=tk.LEFT)
+                    combo = ttk.Combobox(
+                        preset_row,
+                        values=list(PRESET_DISPLAY_ORDER),
+                        textvariable=self._cf_preset_var,
+                        state='readonly',
+                        width=11,
+                        font=tkfont.Font(size=9),
+                    )
+                    combo.pack(side=tk.LEFT, padx=(8, 0))
+                    combo.bind('<<ComboboxSelected>>', lambda _e: self._on_color_preset_changed())
+
+                    row0 = tk.Frame(cf, bg=COLOR_BG)
+                    row0.pack(fill=tk.X, pady=(0, 4))
+                    tk.Checkbutton(
+                        row0,
+                        text='Enable tracking',
+                        variable=self._cf_enable,
+                        command=self._on_color_follow_toggle,
+                        bg=COLOR_BG,
+                        activebackground=COLOR_BG,
+                        font=tkfont.Font(size=9),
+                    ).pack(side=tk.LEFT)
+                    self._cf_pick_btn = tk.Button(
+                        row0,
+                        text='Pick color from camera…',
+                        command=self._start_pick_color,
+                        state=tk.DISABLED,
+                        padx=8,
+                        pady=2,
+                    )
+                    self._cf_pick_btn.pack(side=tk.LEFT, padx=(12, 0))
+
+                    row_inv = tk.Frame(cf, bg=COLOR_BG)
+                    row_inv.pack(fill=tk.X, pady=2)
+                    tk.Checkbutton(
+                        row_inv,
+                        text='Invert pan',
+                        variable=self._cf_inv_pan,
+                        bg=COLOR_BG,
+                        activebackground=COLOR_BG,
+                        font=tkfont.Font(size=8),
+                    ).pack(side=tk.LEFT)
+                    tk.Checkbutton(
+                        row_inv,
+                        text='Invert lift',
+                        variable=self._cf_inv_lift,
+                        bg=COLOR_BG,
+                        activebackground=COLOR_BG,
+                        font=tkfont.Font(size=8),
+                    ).pack(side=tk.LEFT, padx=(12, 0))
+
+                    self._cf_custom_frame = tk.Frame(cf, bg=COLOR_BG)
+                    tol_fr = tk.Frame(self._cf_custom_frame, bg=COLOR_BG)
+                    tol_fr.pack(fill=tk.X, pady=(0, 2))
+                    tk.Label(
+                        tol_fr,
+                        text='Custom H±  S±  V± (OpenCV units)',
+                        bg=COLOR_BG,
+                        fg=COLOR_TEXT_MUTED,
+                        font=tkfont.Font(size=8),
+                    ).pack(side=tk.LEFT)
+                    tk.Label(tol_fr, text='H±', bg=COLOR_BG, font=tkfont.Font(size=8)).pack(
+                        side=tk.LEFT, padx=(10, 0))
+                    tk.Spinbox(
+                        tol_fr,
+                        from_=1,
+                        to=90,
+                        width=4,
+                        textvariable=self._cf_dh,
+                        font=tkfont.Font(size=9),
+                    ).pack(side=tk.LEFT, padx=(2, 8))
+                    tk.Label(tol_fr, text='S±', bg=COLOR_BG, font=tkfont.Font(size=8)).pack(
+                        side=tk.LEFT)
+                    tk.Spinbox(
+                        tol_fr,
+                        from_=5,
+                        to=120,
+                        width=4,
+                        textvariable=self._cf_ds,
+                        font=tkfont.Font(size=9),
+                    ).pack(side=tk.LEFT, padx=(2, 8))
+                    tk.Label(tol_fr, text='V±', bg=COLOR_BG, font=tkfont.Font(size=8)).pack(
+                        side=tk.LEFT)
+                    tk.Spinbox(
+                        tol_fr,
+                        from_=5,
+                        to=120,
+                        width=4,
+                        textvariable=self._cf_dv,
+                        font=tkfont.Font(size=9),
+                    ).pack(side=tk.LEFT, padx=(2, 0))
+
+                    self._cf_status_label = tk.Label(
+                        cf,
+                        text='Select a color preset, then enable tracking.',
+                        bg=COLOR_BG,
+                        fg=COLOR_TEXT_MUTED,
+                        font=tkfont.Font(size=8),
+                        wraplength=320,
+                        justify=tk.LEFT,
+                    )
+                    self._cf_status_label.pack(anchor='w', pady=(6, 0))
+                    self._on_color_preset_changed()
 
         for i, joint in enumerate(TELEOP_JOINTS):
             lo, hi = joint_limits(joint)
@@ -600,11 +876,27 @@ class FollowerUiNode(Node):
             self.get_logger().info(
                 f'Camera panel: subscribe "{cam_topic}" (max width {self._camera_max_width}px).'
             )
+        if self._show_color_follow:
+            if self._cf_has_cv2:
+                self.get_logger().info(
+                    f'Color follow: OpenCV OK; default preset '
+                    f'"{preset_ui_label(self._cf_preset_default_key)}"; ~{self._cf_hz:.1f} Hz, '
+                    f'k_pan={self._cf_k_pan} k_lift={self._cf_k_lift} k_elbow={self._cf_k_elbow}.'
+                )
+            else:
+                self.get_logger().warn(
+                    'Color follow needs OpenCV: pip install opencv-python-headless …'
+                )
         if self._show_port_selector:
             self.get_logger().info(
                 f'Port selector targets node "{self._teleop_node_name}" parameter serial_port.'
             )
             self._root.after(600, self._fetch_active_serial_port_once)
+        if self._show_camera_selector:
+            self.get_logger().info(
+                f'Camera index selector sets parameter camera_index on "{self._teleop_node_name}".'
+            )
+            self._root.after(650, self._fetch_active_camera_index_once)
 
     def _port_client(self) -> AsyncParameterClient:
         if self._port_param_client is None:
@@ -678,6 +970,81 @@ class FollowerUiNode(Node):
         except (ValueError, TypeError, RuntimeError):
             pass
 
+    def _refresh_camera_indices(self) -> None:
+        if self._cam_index_combo is None:
+            return
+        vals = _probe_opencv_camera_indices(self._camera_probe_max)
+        self._cam_index_combo['values'] = vals
+        cur = self._cam_index_combo.get().strip()
+        if cur not in vals and vals:
+            self._cam_index_combo.set(vals[0])
+        if self._cam_index_status is not None:
+            self._cam_index_status.configure(
+                text=f'Probe: {", ".join(vals)} (cv2 open check)',
+                fg=COLOR_TEXT_MUTED,
+            )
+
+    def _apply_camera_index(self) -> None:
+        if self._cam_index_combo is None or self._cam_index_status is None:
+            return
+        raw = self._cam_index_combo.get().strip()
+        try:
+            idx = int(raw, 10)
+        except ValueError:
+            self._cam_index_status.configure(text='Enter a non-negative integer index.', fg='#c53030')
+            return
+        if idx < 0:
+            self._cam_index_status.configure(text='camera_index must be >= 0.', fg='#c53030')
+            return
+        cli = self._port_client()
+        if not cli.wait_for_services(timeout_sec=3.0):
+            self._cam_index_status.configure(
+                text=f'Cannot reach "{self._teleop_node_name}". Start follower_keyboard.',
+                fg='#c53030',
+            )
+            return
+        fut = cli.set_parameters(
+            [Parameter('camera_index', Parameter.Type.INTEGER, idx)])
+        self._spin_until_future(fut)
+        resp = fut.result() if fut.done() else None
+        ok = resp is not None and all(r.successful for r in resp.results)
+        if ok:
+            self._cam_index_status.configure(
+                text=f'camera_index={idx}. Reconnect runs on next teleop tick.',
+                fg='#276749',
+            )
+            self.get_logger().info(
+                f'Requested camera_index={idx} on {self._teleop_node_name}.')
+        else:
+            reason = ''
+            if resp is not None and resp.results:
+                reason = (resp.results[0].reason or '').strip()
+            self._cam_index_status.configure(
+                text=f'Parameter rejected: {reason or "unknown"}',
+                fg='#c53030',
+            )
+
+    def _fetch_active_camera_index_once(self) -> None:
+        if self._cam_index_combo is None:
+            return
+        cli = self._port_client()
+        if not cli.wait_for_services(timeout_sec=0.5):
+            return
+        try:
+            fut = cli.get_parameters(['camera_index'])
+            self._spin_until_future(fut)
+            if not fut.done():
+                return
+            g = fut.result()
+            if not g.values:
+                return
+            v = g.values[0]
+            iv = getattr(v, 'integer_value', None)
+            if iv is not None:
+                self._cam_index_combo.set(str(int(iv)))
+        except (ValueError, TypeError, RuntimeError):
+            pass
+
     def _on_camera_image(self, msg: Image) -> None:
         need = msg.height * msg.step
         blob = bytes(msg.data[:need]) if len(msg.data) >= need else b''
@@ -700,7 +1067,87 @@ class FollowerUiNode(Node):
                 )
                 self._cam_warned_encoding = True
             return
-        self._photo_ref = ImageTk.PhotoImage(pil)
+
+        disp = pil.copy()
+        rw, rh = disp.size
+        rgb_np = np.asarray(pil, dtype=np.uint8)
+        if rgb_np.ndim == 3 and rgb_np.shape[2] >= 3:
+            self._rgb_for_track = np.ascontiguousarray(rgb_np[:, :, :3])
+        else:
+            self._rgb_for_track = None
+
+        self._last_centroid = None
+        if (
+            self._show_color_follow
+            and self._cf_has_cv2
+            and self._color_follow_ready()
+            and self._rgb_for_track is not None
+        ):
+            pkey = self._get_cf_preset_key()
+            try:
+                if pkey == 'custom':
+                    h0, s0, v0 = self._hsv_pick
+                    win = HsvWindow(
+                        h0,
+                        s0,
+                        v0,
+                        int(self._cf_dh.get()),
+                        int(self._cf_ds.get()),
+                        int(self._cf_dv.get()),
+                    )
+                    cent, area, _mask = find_color_blob_centroid(
+                        self._rgb_for_track,
+                        'custom',
+                        max(50, self._cf_min_area),
+                        custom_window=win,
+                    )
+                else:
+                    cent, area, _mask = find_color_blob_centroid(
+                        self._rgb_for_track,
+                        pkey,
+                        max(50, self._cf_min_area),
+                    )
+                self._last_centroid = cent
+                self._last_track_area = area
+            except (RuntimeError, ValueError, tk.TclError) as exc:
+                self.get_logger().warn(f'Color track: {exc}')
+
+        draw = ImageDraw.Draw(disp)
+        cx0, cy0 = rw // 2, rh // 2
+        cross = '#00ff88'
+        draw.line((cx0 - 14, cy0, cx0 + 14, cy0), fill=cross, width=1)
+        draw.line((cx0, cy0 - 14, cx0, cy0 + 14), fill=cross, width=1)
+        if self._last_centroid is not None:
+            bx, by = int(self._last_centroid[0]), int(self._last_centroid[1])
+            r = 7
+            draw.ellipse((bx - r, by - r, bx + r, by + r), outline='#ff3366', width=2)
+
+        if self._cf_status_label is not None:
+            if not self._color_follow_ready():
+                txt = (
+                    'Choose "Custom", pick a pixel on the camera, then enable tracking.'
+                )
+            elif self._last_centroid is None:
+                if self._get_cf_preset_key() == 'custom':
+                    txt = (
+                        f'No blob (≥{self._cf_min_area} px). Widen H/S/V or pick again.'
+                    )
+                else:
+                    lbl = self._cf_preset_var.get()
+                    txt = (
+                        f'No {lbl} blob (≥{self._cf_min_area} px). Try lighting or Custom.'
+                    )
+            else:
+                bx, by = self._last_centroid
+                txt = (
+                    f'Blob center ≈ ({bx:.0f},{by:.0f})  area={self._last_track_area}px'
+                )
+            try:
+                self._cf_status_label.configure(text=txt)
+            except tk.TclError:
+                pass
+
+        self._photo_ref = ImageTk.PhotoImage(disp)
         self._cam_label.configure(image=self._photo_ref, text='', padx=0, pady=0)
 
     def _on_var_changed(self, joint: str) -> None:
@@ -800,6 +1247,8 @@ class FollowerUiNode(Node):
         if self._show_program_panel:
             for w in self._program_btns_need_arm:
                 w.configure(state=tk.NORMAL)
+        self._sync_cf_pick_button_state()
+        self._refresh_color_follow_scale_lock()
         self._hint.configure(
             text='Sliders armed: each move publishes that joint. Keyboard teleop still works.',
             fg='#2d3748',
@@ -814,8 +1263,12 @@ class FollowerUiNode(Node):
             return
         if self._dragging:
             return
+        color_lock = (
+            self._show_color_follow and self._cf_has_cv2 and self._cf_enable.get())
         idx = {n: i for i, n in enumerate(msg.name)}
         for joint in TELEOP_JOINTS:
+            if color_lock and joint in COLOR_FOLLOW_JOINTS:
+                continue
             if joint not in idx:
                 continue
             pi = idx[joint]
@@ -830,16 +1283,160 @@ class FollowerUiNode(Node):
             var.set(pos)
         self._arm_sliders()
 
+    def _get_cf_preset_key(self) -> str:
+        return self._cf_preset_var.get().strip().lower()
+
+    def _color_follow_ready(self) -> bool:
+        return self._get_cf_preset_key() != 'custom' or self._color_picked
+
+    def _sync_cf_pick_button_state(self) -> None:
+        if self._cf_pick_btn is None:
+            return
+        if not self._armed or not self._cf_has_cv2:
+            self._cf_pick_btn.configure(state=tk.DISABLED)
+            return
+        if self._get_cf_preset_key() == 'custom':
+            self._cf_pick_btn.configure(state=tk.NORMAL)
+        else:
+            self._cf_pick_btn.configure(state=tk.DISABLED)
+
+    def _on_color_preset_changed(self) -> None:
+        if self._cf_custom_frame is None:
+            return
+        if self._get_cf_preset_key() == 'custom':
+            self._cf_custom_frame.pack(fill=tk.X, pady=(4, 0))
+        else:
+            self._cf_custom_frame.pack_forget()
+            self._pick_color_pending = False
+        self._sync_cf_pick_button_state()
+        if self._cf_pick_btn is not None and self._get_cf_preset_key() != 'custom':
+            self._cf_pick_btn.configure(text='Pick color from camera…')
+
+    def _refresh_color_follow_scale_lock(self) -> None:
+        follow = (
+            self._show_color_follow and self._cf_has_cv2 and self._cf_enable.get())
+        for joint in COLOR_FOLLOW_JOINTS:
+            sc = self._scales.get(joint)
+            if sc is None:
+                continue
+            if follow:
+                sc.configure(state=tk.DISABLED)
+            else:
+                sc.configure(state=tk.NORMAL if self._armed else tk.DISABLED)
+
+    def _on_color_follow_toggle(self) -> None:
+        if not self._cf_has_cv2:
+            self._cf_enable.set(False)
+            return
+        if self._cf_enable.get() and not self._color_follow_ready():
+            self._cf_enable.set(False)
+            if self._cf_status_label is not None:
+                self._cf_status_label.configure(
+                    text='For Custom mode, pick a pixel on the camera first.',
+                    fg='#c53030',
+                )
+            return
+        self._refresh_color_follow_scale_lock()
+        if self._cf_enable.get():
+            self._last_color_control = 0.0
+            self.get_logger().info(
+                'Color follow enabled: pan/lift/elbow sliders locked; disable to edit them.'
+            )
+        else:
+            self.get_logger().info('Color follow disabled.')
+
+    def _start_pick_color(self) -> None:
+        if (
+            not self._armed
+            or not self._cf_has_cv2
+            or self._cf_pick_btn is None
+            or self._get_cf_preset_key() != 'custom'
+        ):
+            return
+        self._pick_color_pending = True
+        self._cf_pick_btn.configure(text='Click on camera…')
+
+    def _on_cam_image_click(self, event: tk.Event) -> None:
+        if not self._pick_color_pending or self._rgb_for_track is None:
+            return
+        x, y = int(event.x), int(event.y)
+        h, w, _ = self._rgb_for_track.shape
+        if not (0 <= x < w and 0 <= y < h):
+            return
+        r = int(self._rgb_for_track[y, x, 0])
+        g = int(self._rgb_for_track[y, x, 1])
+        b = int(self._rgb_for_track[y, x, 2])
+        try:
+            h0, s0, v0 = rgb_pixel_to_hsv(r, g, b)
+        except RuntimeError as exc:
+            self.get_logger().error(str(exc))
+            return
+        self._hsv_pick = (h0, s0, v0)
+        self._color_picked = True
+        self._pick_color_pending = False
+        if self._cf_pick_btn is not None:
+            self._cf_pick_btn.configure(text='Pick color from camera…')
+        self.get_logger().info(f'Picked color OpenCV HSV: H={h0} S={s0} V={v0} (RGB {r},{g},{b})')
+
+    def _color_follow_control_tick(self, now: float) -> None:
+        if not self._show_color_follow or not self._cf_has_cv2:
+            return
+        if not self._cf_enable.get():
+            return
+        if not self._armed or self._playback_active or self._dragging:
+            return
+        if not self._color_follow_ready() or self._rgb_for_track is None:
+            return
+        if now - self._last_color_control < self._cf_period_s:
+            return
+        self._last_color_control = now
+        if self._last_centroid is None:
+            return
+        hh, ww, _ = self._rgb_for_track.shape
+        cx, cy = self._last_centroid
+        ex = (cx - ww * 0.5) / max(ww * 0.5, 1.0)
+        ey = (cy - hh * 0.5) / max(hh * 0.5, 1.0)
+        if self._cf_inv_pan.get():
+            ex = -ex
+        if self._cf_inv_lift.get():
+            ey = -ey
+
+        def nudge(cur: float, gain: float, err: float) -> float:
+            d = gain * err
+            d = max(-self._cf_max_step, min(self._cf_max_step, d))
+            return cur + d
+
+        msg = JointState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        pairs = (
+            ('shoulder_pan', self._cf_k_pan, ex),
+            ('shoulder_lift', self._cf_k_lift, ey),
+            ('elbow_flex', self._cf_k_elbow, ey * 0.65),
+        )
+        for joint, kg, err in pairs:
+            lo, hi = joint_limits(joint)
+            cur = float(self._vars[joint].get())
+            nv = max(lo, min(hi, nudge(cur, kg, err)))
+            self._vars[joint].set(nv)
+            msg.name.append(joint)
+            msg.position.append(nv)
+        if msg.name:
+            self._pub.publish(msg)
+
     def _spin_ros_tick(self) -> None:
         rclpy.spin_once(self, timeout_sec=0.0)
+        now = time.monotonic()
         if self._show_camera:
-            now = time.monotonic()
             if now - self._last_cam_draw >= self._cam_period_s:
                 self._last_cam_draw = now
                 try:
                     self._update_camera_frame()
                 except (tk.TclError, ValueError, OSError):
                     pass
+        try:
+            self._color_follow_control_tick(now)
+        except (tk.TclError, ValueError, TypeError, RuntimeError):
+            pass
         if rclpy.ok() and self._root.winfo_exists():
             self._root.after(self._ros_spin_ms, self._spin_ros_tick)
 
